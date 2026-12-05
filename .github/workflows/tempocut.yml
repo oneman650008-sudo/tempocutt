@@ -1,0 +1,111 @@
+name: Build TempoCut Windows installer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tempocut.zip'
+      - '.github/workflows/tempocut.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract project ZIP and locate Tauri app
+        id: locate
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'tempocut.zip'
+          if (-not (Test-Path $archive)) {
+            throw 'tempocut.zip was not found in the repository root.'
+          }
+
+          $extractDir = Join-Path $env:RUNNER_TEMP 'tempocut-project'
+          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+
+          Expand-Archive -LiteralPath $archive -DestinationPath $extractDir -Force
+          Write-Host "Extracted $((Get-ChildItem $extractDir -Recurse -File).Count) files"
+
+          $config = Get-ChildItem $extractDir -Filter tauri.conf.json -Recurse -File |
+            Where-Object { $_.FullName -match '[\\/]src-tauri[\\/]tauri\.conf\.json$' } |
+            Select-Object -First 1
+          if (-not $config) {
+            throw 'ZIP does not contain src-tauri/tauri.conf.json'
+          }
+
+          $projectDir = Split-Path (Split-Path $config.FullName -Parent) -Parent
+          foreach ($required in @('package.json', 'src', 'src-tauri/Cargo.toml', 'src-tauri/src/main.rs')) {
+            if (-not (Test-Path (Join-Path $projectDir $required))) {
+              throw "Missing required path: $required"
+            }
+          }
+
+          "project_dir=$projectDir" >> $env:GITHUB_OUTPUT
+          Write-Host "Using project directory: $projectDir"
+
+      - name: Verify icons and bundle config
+        shell: pwsh
+        run: |
+          $projectDir = '${{ steps.locate.outputs.project_dir }}'
+          $iconDir = Join-Path $projectDir 'src-tauri\icons'
+          foreach ($f in @('icon.ico','32x32.png','128x128.png','256x256.png','icon.png')) {
+            if (-not (Test-Path (Join-Path $iconDir $f))) { throw "Missing icon: $f" }
+          }
+          Get-ChildItem $iconDir | Format-Table Name, Length
+
+          $conf = Join-Path $projectDir 'src-tauri\tauri.conf.json'
+          $json = Get-Content $conf -Raw | ConvertFrom-Json
+          if (-not $json.bundle.icon -or @($json.bundle.icon).Count -eq 0) {
+            throw 'tauri.conf.json has no bundle.icon array'
+          }
+          Write-Host "bundle.icon entries: $(@($json.bundle.icon).Count)"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          npm pkg set "devDependencies.esbuild=^0.28.2"
+          npm install --legacy-peer-deps
+
+      - name: Build installers
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: npx tauri build --bundles msi,nsis
+
+      - name: List bundle output
+        shell: pwsh
+        run: |
+          $bundle = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'tempocut-project') -Directory -Recurse -Filter 'bundle' |
+            Where-Object { $_.FullName -match '[\\/]release[\\/]bundle$' } |
+            Select-Object -First 1
+          if ($bundle) {
+            Get-ChildItem $bundle.FullName -Recurse -File |
+              Select-Object FullName, @{N='MB';E={[math]::Round($_.Length/1MB,1)}} |
+              Format-Table -AutoSize
+          } else {
+            Write-Host 'bundle directory not found'
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TempoCut-Windows-Installers
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            ${{ steps.locate.outputs.project_dir }}/src-tauri/target/release/bundle/msi/*.msi
+            ${{ steps.locate.outputs.project_dir }}/src-tauri/target/release/bundle/nsis/*.exe
